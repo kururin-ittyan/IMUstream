@@ -57,13 +57,17 @@ struct MockTransport {
     bool page_aware;
     uint8_t page;
     uint8_t page1_regs[256];
+    bool bmi_auto_init;  // INIT_CTRL=1 で INTERNAL_STATUS=1 にする
+    uint16_t init_addr_log[512];
+    int init_addr_count;
 
     MockTransport()
         : write_count(0), read_count(0), burst_write_count(0),
           burst_bytes_total(0), burst_last_reg(0), burst_last_len(0),
           burst_last_progmem(false), delay_count(0), delay_total_ms(0),
           fail_writes(false), fail_reads(false), fail_write_at(-1),
-          page_aware(false), page(0) {
+          page_aware(false), page(0), bmi_auto_init(true),
+          init_addr_count(0) {
         memset(regs, 0, sizeof(regs));
         memset(page1_regs, 0, sizeof(page1_regs));
         memset(burst_data, 0, sizeof(burst_data));
@@ -81,6 +85,8 @@ struct MockTransport {
         if (fail_writes || index == fail_write_at) return false;
         if (page_aware && reg == 0x07) page = value;
         file()[reg] = value;
+        if (bmi_auto_init && reg == 0x59 && value == 0x01)
+            regs[0x21] = 0x01;
         return true;
     }
     bool readRegs(uint8_t reg, uint8_t *buf, uint8_t len) {
@@ -112,6 +118,11 @@ struct MockTransport {
         } else {
             for (uint16_t i = 0; i < len; ++i)
                 file()[static_cast<uint8_t>(reg + i)] = buf[i];
+            if (reg == 0x5B && init_addr_count < 512) {
+                init_addr_log[init_addr_count++] =
+                    static_cast<uint16_t>(buf[0] |
+                                          (buf[1] << 4));
+            }
             // INIT_ADDR 書き込みも記録として残す
             if (write_count < 512) {
                 writes[write_count].reg = reg;
@@ -149,6 +160,10 @@ static void test_mpu6050() {
     CHECK(imu.good());
     CHECK(imu.begin());
     CHECK(t.wrote(0x6B, 0x01));       // SLEEP 解除 + CLKSEL=1
+    CHECK(t.wrote(0x6C, 0x00));       // PWR_MGMT_2 正規化
+    CHECK(t.wrote(0x1A, 0x00));       // CONFIG 正規化
+    CHECK(t.wrote(0x19, 0x00));       // SMPLRT_DIV 正規化
+    CHECK(t.delay_total_ms >= 100);   // 起動待ち
     CHECK(t.wrote(0x1B, 0x00));       // FS_SEL=0
     CHECK(t.wrote(0x1C, 0x00));       // AFS_SEL=0
     // サンプル: accel (16384, -16384, 0), temp 0, gyro (131, -262, 32767)
@@ -175,7 +190,20 @@ static void test_mpu6050() {
     CHECK(t.read_count == reads_before + 1);  // 2回目は触れない
     imu.clear();
     t.fail_reads = false;
+    // clear() 後は begin() なしで読めない (回復手順の強制)
+    CHECK(!imu.read(raw));
+    CHECK(imu.last_error() == Error::NotBegun);
+    imu.clear();
     CHECK(imu.begin());  // clear 後再試行
+    CHECK(imu.last_error() == Error::None);  // 成功でエラー消去
+    // 失敗時に出力引数を変えない
+    raw.accel_x = 12345;
+    t.fail_reads = true;
+    CHECK(!imu.read(raw));
+    CHECK(raw.accel_x == 12345);
+    imu.clear();
+    t.fail_reads = false;
+    CHECK(imu.begin());
     CHECK(imu.read(raw));
 }
 
@@ -238,12 +266,17 @@ static void test_mpu9250_mag() {
     CHECK(imu.readExtension(mag));
     // ASA 補正: x=1000*(256+16)/256=1063(丸め), y=-1000, z=500*224/256=438
     CHECK(mag.x == 1063);
+    CHECK(!mag.data_skipped);
     CHECK(mag.y == -1000);
     CHECK(mag.z == 438);
     imustream::MagPhysicalSample mphys;
     Backend::mag_to_physical(mag, mphys);
     CHECK_NEAR(mphys.y_ut, -150.0, 1e-4);
-    // DRDY なし → NotReady (sticky にならない)
+    // DOR が立てば data_skipped に残る
+    mag_t.regs[0x02] = 0x03;
+    CHECK(imu.readExtension(mag));
+    CHECK(mag.data_skipped);
+    // DRDY なし → NotReady (sticky にならない、データに触れない)
     mag_t.regs[0x02] = 0x00;
     CHECK(!imu.readExtension(mag));
     CHECK(imu.last_error() == Error::NotReady);
@@ -304,7 +337,7 @@ static void test_bmi270() {
         fake_config[i] = static_cast<uint8_t>(i & 0xFF);
     MockTransport t;
     t.regs[0x00] = 0x24;
-    t.regs[0x21] = 0x01;  // INTERNAL_STATUS init_ok
+    // INTERNAL_STATUS は未初期化 (0)。INIT_CTRL=1 でモックが立てる
     typedef imustream::Bmi270<2, 2000, 100, 200, 32> Backend;
     imustream::Imu<MockTransport, Backend> imu(t);
 #if defined(IMUSTREAM_BMI270_NO_BUNDLED_CONFIG)
@@ -328,12 +361,17 @@ static void test_bmi270() {
     CHECK(memcmp(t.burst_data, fake_config, 8192) == 0);
 #else
     CHECK(memcmp(t.burst_data,
-                 imustream::detail::bmi270_bundled_config, 8192) == 0);
+                 imustream::detail::Bmi270BundledConfig<void>::data, 8192) == 0);
     // ChunkSize=32 なので INIT_ADDR + INIT_DATA が 256 回ずつ
     CHECK(t.burst_write_count == 512);
 #endif
     CHECK(t.burst_last_progmem);
-    CHECK(t.delay_total_ms >= 21);  // 1ms + 20ms
+    CHECK(t.delay_total_ms >= 67);  // 2ms + 20ms + ジャイロ起動45ms
+    // INIT_ADDR は word addressing で 0,16,32,... と進む
+    CHECK(t.init_addr_count == 256);
+    CHECK(t.init_addr_log[0] == 0);
+    CHECK(t.init_addr_log[1] == 16);
+    CHECK(t.init_addr_log[255] == 4080);
     CHECK(t.wrote(0x41, 0x00));     // ACC_RANGE 2g
     CHECK(t.wrote(0x43, 0x00));     // GYR_RANGE 2000dps
     CHECK(t.wrote(0x40, 0xA8));     // ACC_CONF 100Hz
@@ -349,6 +387,7 @@ static void test_bmi270() {
     CHECK(raw.gyro_z == -164);
     CHECK(raw.temp == 512);
     CHECK_NEAR(Backend::temperature_c(raw.temp), 24.0, 1e-6);
+    CHECK(isnan(Backend::temperature_c(-32768)));  // 無効値は NaN
     CHECK(Backend::temperature_valid(raw.temp));
     CHECK(!Backend::temperature_valid(-32768));
     // 転送済みセッションでは begin() で設定再適用でき、再転送しない
@@ -357,11 +396,28 @@ static void test_bmi270() {
     CHECK(imu.begin());
     CHECK(t.burst_write_count == burst_before);
     CHECK(t.burst_bytes_total == bytes_before);
+    // センサーだけ電源断 (INTERNAL_STATUS が戻る) → 再転送する
+    t.regs[0x21] = 0x00;
+    t.burst_bytes_total = 0;
+#if defined(IMUSTREAM_BMI270_NO_BUNDLED_CONFIG)
+    CHECK(imu.beginWithConfig(fake_config, 8192, true));
+#else
+    CHECK(imu.begin());
+#endif
+    CHECK(t.burst_bytes_total == 8192);
+    // MCU だけ再起動 (デバイスは初期化済み) → 再転送しない
+    {
+        MockTransport t6;
+        t6.regs[0x00] = 0x24;
+        t6.regs[0x21] = 0x01;
+        imustream::Imu<MockTransport, Backend> imu6(t6);
+        CHECK(imu6.begin());
+        CHECK(t6.burst_bytes_total == 0);
+    }
 #if !defined(IMUSTREAM_BMI270_NO_BUNDLED_CONFIG)
     // 同梱時でも自前 blob を beginWithConfig で渡せる
     MockTransport t5;
     t5.regs[0x00] = 0x24;
-    t5.regs[0x21] = 0x01;
     imustream::Imu<MockTransport, Backend> imu5(t5);
     CHECK(imu5.beginWithConfig(fake_config, 8192, false));
     CHECK(memcmp(t5.burst_data, fake_config, 8192) == 0);
@@ -386,12 +442,15 @@ static void test_bmi270_failures() {
     MockTransport t2;
     t2.regs[0x00] = 0x24;
     t2.regs[0x21] = 0x02;  // init_err
+    t2.bmi_auto_init = false;
     imustream::Imu<MockTransport, Backend> imu2(t2);
 #if defined(IMUSTREAM_BMI270_NO_BUNDLED_CONFIG)
     CHECK(!imu2.beginWithConfig(fake_config, 8192, false));
 #else
     CHECK(!imu2.begin());
-    CHECK(t2.burst_bytes_total == 8192);  // 転送自体は行われた
+    // ソフトリセットして1回再試行するので転送は2回分
+    CHECK(t2.burst_bytes_total == 16384);
+    CHECK(t2.wrote(0x7E, 0xB6));  // CMD ソフトリセット
 #endif
     CHECK(imu2.last_error() == Error::DeviceError);
     CHECK(!t2.wrote(0x7D, 0x0E));
@@ -401,14 +460,128 @@ static void test_bmi270_failures() {
     imustream::Imu<MockTransport, Backend> imu3(t3);
     CHECK(!imu3.beginWithConfig(fake_config, 8191, false));
     CHECK(t3.write_count == 0);
+    imu3.clear();
+    CHECK(!imu3.beginWithConfig(fake_config, 4096, false));
+    CHECK(t3.write_count == 0);  // 部分転送も拒否
     // 転送中の輸送エラー
     MockTransport t4;
     t4.regs[0x00] = 0x24;
-    t4.regs[0x21] = 0x01;
     t4.fail_writes = true;
     imustream::Imu<MockTransport, Backend> imu4(t4);
     CHECK(!imu4.beginWithConfig(fake_config, 8192, false));
     CHECK(imu4.last_error() == Error::Transport);
+}
+
+
+static void test_bmi270_v02() {
+    // CAS 補正: factor_zx=32、gyro_x 生値1000、gyro_z=512
+    // -> 1000 - 32*512/512 = 968
+    MockTransport t;
+    t.regs[0x00] = 0x24;
+    t.regs[0x21] = 0x01;  // 初期化済み
+    t.regs[0x3C] = 32;    // GYR_CAS factor_zx
+    typedef imustream::Bmi270<> Backend;
+    imustream::Imu<MockTransport, Backend> imu(t);
+    CHECK(imu.begin());
+    CHECK(imu.backend_state().cas_valid);
+    CHECK(imu.backend_state().cas_factor == 32);
+    CHECK(imu.backend_state().settings_applied);
+    t.regs[0x03] = 0xC0;  // STATUS drdy acc+gyr
+    t.regs[0x12] = 0xE8; t.regs[0x13] = 0x03;  // gyro x = 1000
+    t.regs[0x16] = 0x00; t.regs[0x17] = 0x02;  // gyro z = 512
+    t.regs[0x18] = 0x00; t.regs[0x19] = 0x64; t.regs[0x1A] = 0x00;
+    RawSample raw;
+    CHECK(imu.read(raw));
+    CHECK(raw.gyro_x == 968);
+    CHECK(raw.gyro_z == 512);
+    // 拡張サンプル: センサータイム 0x6400 = 25600 tick = 1秒
+    imustream::Bmi270Sample sample;
+    CHECK(imu.readExtension(sample));
+    CHECK(sample.sensor_time == 25600);
+    CHECK(Backend::sensor_time_us(sample.sensor_time) == 1000000);
+    CHECK(sample.status == 0xC0);
+    CHECK(sample.raw.gyro_x == 968);
+    // ステータス一式
+    t.regs[0x02] = 0x41;  // ERR_REG fatal+fifo
+    t.regs[0x1B] = 0x05;  // EVENT por + error_code=1
+    t.regs[0x4A] = 0x09;  // SATURATION acc_x + gyr_x
+    imustream::Bmi270Status status;
+    CHECK(imu.readExtension(status));
+    CHECK(status.drdy_acc() && status.drdy_gyr());
+    CHECK(status.fatal_err() && status.fifo_err());
+    CHECK(status.por_detected());
+    CHECK(status.config_error_code() == 1);
+    CHECK(status.init_ok());
+    CHECK(status.saturated_acc() && status.saturated_gyr());
+    // 電源モード: suspend -> normal で設定再適用
+    CHECK(imustream::bmi270_set_power(
+        imu, imustream::Bmi270PowerMode::Suspend));
+    CHECK(t.regs[0x7D] == 0x00);
+    CHECK(!imu.backend_state().settings_applied);
+    // suspend 中の読みはリセット値/保持値を正常扱いせず NotReady
+    CHECK(!imu.read(raw));
+    CHECK(imu.good());
+    CHECK(imu.last_error() == Error::NotReady);
+    // filter_perf=1 では LowPower を引数不正として非 sticky 拒否
+    CHECK(!imustream::bmi270_set_power(
+        imu, imustream::Bmi270PowerMode::LowPower));
+    CHECK(imu.good());
+    CHECK(imu.last_error() == Error::NotReady);
+    CHECK(!imustream::bmi270_set_power(
+        imu, static_cast<imustream::Bmi270PowerMode>(99)));
+    CHECK(imu.good());
+    CHECK(imustream::bmi270_set_power(
+        imu, imustream::Bmi270PowerMode::Normal));
+    CHECK(t.regs[0x7D] == 0x0E);
+    CHECK(imu.read(raw));
+    // fast power-up
+    CHECK(imustream::bmi270_set_fast_power_up(imu, true));
+    CHECK((t.regs[0x7C] & 0x04) != 0);
+    CHECK(imu.backend_state().fast_power_up);
+    // soft reset 成功時は clear まで行い、begin() で再初期化できる
+    t.regs[0x21] = 0x01;  // mock は転送済み状態を維持する
+    CHECK(imustream::bmi270_soft_reset(imu));
+    CHECK(imu.good());
+    CHECK(!imu.begun());
+    CHECK(imu.begin());
+
+    // フィルタ設定のコンパイル時選択
+    MockTransport t2;
+    t2.regs[0x00] = 0x24;
+    t2.regs[0x21] = 0x01;
+    typedef imustream::Bmi270<4, 500, 50, 100, 32,
+                              false, 3, false, true, 1> UlpBackend;
+    imustream::Imu<MockTransport, UlpBackend> imu2(t2);
+    CHECK(imu2.begin());
+    CHECK(t2.wrote(0x40, 0x37));  // acc ulp, avg8, 50Hz
+    CHECK(t2.wrote(0x42, 0x58));  // gyr ulp, noise hp, OSR2, 100Hz
+    CHECK(imustream::bmi270_set_power(
+        imu2, imustream::Bmi270PowerMode::LowPower));
+    CHECK((t2.regs[0x7C] & 0x01) != 0);  // APS 有効
+    CHECK(imu2.backend_state().settings_applied);
+
+    // beginWithConfig: 別 blob の後出しは拒否、同一ポインタは可
+    MockTransport t3;
+    t3.regs[0x00] = 0x24;
+    imustream::Imu<MockTransport, Backend> imu3(t3);
+    CHECK(imu3.beginWithConfig(fake_config, 8192, false));
+    static uint8_t other_config[8192];
+    CHECK(!imu3.beginWithConfig(other_config, 8192, false));
+    CHECK(imu3.last_error() == Error::DeviceError);
+    imu3.clear();
+    CHECK(imu3.beginWithConfig(fake_config, 8192, false));
+
+    // 診断取得: init_err で diag が残る
+    MockTransport t4;
+    t4.regs[0x00] = 0x24;
+    t4.regs[0x21] = 0x02;
+    t4.regs[0x02] = 0x01;
+    t4.bmi_auto_init = false;
+    imustream::Imu<MockTransport, Backend> imu4(t4);
+    CHECK(!imu4.beginWithConfig(fake_config, 8192, false));
+    CHECK(imu4.backend_state().diag_valid);
+    CHECK((imu4.backend_state().diag_internal_status & 0x0F) == 2);
+    CHECK((imu4.backend_state().diag_err_reg & 0x01) != 0);
 }
 
 // ---------- BNO055 ----------
@@ -416,8 +589,9 @@ static void test_bno055() {
     MockTransport t;
     t.page_aware = true;
     t.regs[0x00] = 0xA0;
-    t.page1_regs[0x08] = 0xE0;  // ACC_CONFIG 他ビット保持の確認用
-    t.page1_regs[0x0A] = 0x38;  // GYR_CONFIG_0 他ビット保持
+    t.regs[0x01] = 0xFB; t.regs[0x02] = 0x32; t.regs[0x03] = 0x0F;
+    t.page1_regs[0x08] = 0xE0;  // 前回設定残留 (正規化される)
+    t.page1_regs[0x0A] = 0x00;
     typedef imustream::Bno055<imustream::Bno055Mode::Ndof, 4, 2000>
         Backend;
     imustream::Imu<MockTransport, Backend> imu(t);
@@ -426,10 +600,10 @@ static void test_bno055() {
     CHECK(t.wrote(0x3B, 0x01));  // UNIT_SEL mg/dps/deg/C
     CHECK(t.wrote(0x3E, 0x00));  // PWR_MODE Normal
     CHECK(t.page == 0);         // ページ0へ戻っている
-    CHECK(t.page1_regs[0x08] == 0xE1);  // range=4g(1)、他ビット保持
-    CHECK(t.page1_regs[0x0A] == 0x38);  // range=2000(0)、他ビット保持
+    CHECK(t.page1_regs[0x08] == 0x0D);  // Normal/62.5Hz/4g へ正規化
+    CHECK(t.page1_regs[0x0A] == 0x38);  // 32Hz/2000dps へ正規化
     CHECK(t.regs[0x3D] == 0x0C);        // NDOF
-    CHECK(t.delay_total_ms == 19 + 7);  // モード遷移待ち
+    CHECK(t.delay_total_ms == 20 + 1 + 8);  // モード遷移待ち+余裕
     // 生値: accel x=1000mg, gyro y=160 (10dps), temp=-5
     t.regs[0x08] = 0xE8; t.regs[0x09] = 0x03;
     t.regs[0x16] = 0xA0; t.regs[0x17] = 0x00;
@@ -472,19 +646,46 @@ static void test_bno055_identity_and_amg() {
     imustream::Imu<MockTransport, imustream::Bno055<> > imu(t);
     CHECK(!imu.begin());
     CHECK(imu.last_error() == Error::IdentityMismatch);
-    CHECK(t.write_count == 0);
+    // ページ回復の PAGE_ID=0 書き込み1回だけ許容
+    CHECK(t.write_count == 1);
+    CHECK(t.wrote(0x07, 0x00));
     // AMG モード (非フュージョン) の begin
     MockTransport t2;
     t2.page_aware = true;
     t2.regs[0x00] = 0xA0;
+    t2.regs[0x01] = 0xFB; t2.regs[0x02] = 0x32; t2.regs[0x03] = 0x0F;
     typedef imustream::Bno055<imustream::Bno055Mode::Amg, 16, 125>
         AmgBackend;
     imustream::Imu<MockTransport, AmgBackend> imu2(t2);
     CHECK(imu2.begin());
     CHECK(t2.regs[0x3D] == 0x07);
-    CHECK(t2.page1_regs[0x08] == 0x03);  // 16g
-    CHECK(t2.page1_regs[0x0A] == 0x04);  // 125dps
+    CHECK(t2.page1_regs[0x08] == 0x0F);  // 62.5Hz/16g
+    CHECK(t2.page1_regs[0x0A] == 0x3C);  // 32Hz/125dps
     CHECK(!AmgBackend::is_fusion_mode);
+    // ページ1で失敗しても clear→begin で回復できる
+    MockTransport t3;
+    t3.page_aware = true;
+    t3.regs[0x00] = 0xA0;
+    t3.regs[0x01] = 0xFB; t3.regs[0x02] = 0x32; t3.regs[0x03] = 0x0F;
+    imustream::Imu<MockTransport, imustream::Bno055<> > imu3(t3);
+    // ページ1切替後の ACC_CONFIG 書き込みで失敗させる
+    // 書き込み順: OPR,PWR,PAGE0,UNIT,TEMP,AXIS_CFG,AXIS_SIGN,
+    // PAGE1,ACC_CONFIG(8番目 index)
+    t3.fail_write_at = 8;
+    CHECK(!imu3.begin());
+    CHECK(t3.page == 1);  // ページ1に残っている
+    imu3.clear();
+    t3.fail_write_at = -1;
+    CHECK(imu3.begin());  // ページを戻して再試行できる
+    CHECK(t3.page == 0);
+    // 磁気拡張読み
+    t3.regs[0x0E] = 0x00; t3.regs[0x0F] = 0x02;  // x=512 -> 32uT
+    imustream::Bno055MagSample bmag;
+    CHECK(imu3.readExtension(bmag));
+    CHECK(bmag.x == 512);
+    imustream::Bno055MagPhysical bmp;
+    imustream::Bno055<>::mag_to_physical(bmag, bmp);
+    CHECK_NEAR(bmp.x_ut, 32.0, 1e-6);
 }
 
 int main() {
@@ -494,6 +695,7 @@ int main() {
     test_mpu9150_mag_and_identity();
     test_bmi270();
     test_bmi270_failures();
+    test_bmi270_v02();
     test_bno055();
     test_bno055_identity_and_amg();
     printf("%d checks, %d failures\n", checks, failures);

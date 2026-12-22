@@ -4,9 +4,11 @@
 // BMI270 は電源投入ごとに 8192 バイトの config file 転送が必須だが、
 // 公式 config file をライブラリに同梱しているため、利用者側の
 // 用意は不要。imu.begin() だけで転送と初期化が完了する。
-// (Flash +8192 バイト。避けたい場合は IMUstreamBmi270.h の
-//  include 前に IMUSTREAM_BMI270_NO_BUNDLED_CONFIG を定義し、
+// (Flash +8192 バイト実体1コピー。避けたい場合は
+//  IMUstreamBmi270.h の include 前に
+//  IMUSTREAM_BMI270_NO_BUNDLED_CONFIG を定義し、
 //  beginWithConfig() で自前の blob を渡す。README 参照)
+// ジャイロ X 軸は GYR_CAS クロス感度補正済みの値を返す。
 #include <Wirestream.h>
 #include <IMUstream.h>
 #include <IMUstreamBmi270.h>
@@ -54,9 +56,13 @@ void loop() {
         Serial.print("imu failed, error=");
         Serial.println(static_cast<int>(imu.last_error()));
         imu.clear();
-        // 転送済みセッションなら begin() で設定再適用できる。
-        // センサーだけ電源断した場合は config 再転送が要るため、
-        // MCU ごと再起動するか新しい Imu オブジェクトで begin() する。
+        // 同じ Imu オブジェクトで回復できる。begin() が実デバイスの
+        // INTERNAL_STATUS を見て、初期化済みなら設定再適用、
+        // 未初期化 (センサーだけ電源断・再投入等) なら
+        // ソフトリセットして config 再転送する。
+        // ただし電源断後の read() 自体はリセット値を正常サンプル
+        // として返し得るため、検出が要る場合は Bmi270Status の
+        // por_detected / internal_message を定期確認すること。
         imu.begin();
         delay(1000);
         return;

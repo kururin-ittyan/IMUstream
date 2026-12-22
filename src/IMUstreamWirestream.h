@@ -1,4 +1,4 @@
-// IMUstreamWirestream.h - Wirestream アダプタ (opt-in, v0.1.0)
+// IMUstreamWirestream.h - Wirestream アダプタ (opt-in, v0.2.0)
 // Wirestream の Device 型を IMUstream の輸送概念に適合させる薄い層。
 //
 // 使い方 (include 順序が重要。このヘッダは Wirestream.h を
@@ -31,6 +31,8 @@
 
 #if defined(ARDUINO)
 #include <Arduino.h>
+#else
+#error "IMUstreamWirestream.h requires Arduino (delayMs). Use a mock transport on host."
 #endif
 
 #include "IMUstream.h"
@@ -68,11 +70,9 @@ struct WirestreamTransport {
     }
 
     void delayMs(uint16_t ms) {
-#if defined(ARDUINO)
-        ::delay(ms);
-#else
-        (void)ms;  // ホストではモック輸送を使うこと
-#endif
+        // 契約は「指定 ms 以上」。ESP32 の delay() は tick 量子化で
+        // 最大約1ms 短く戻りうるため 1ms 余分に待つ。
+        ::delay(static_cast<unsigned long>(ms) + 1);
     }
 };
 

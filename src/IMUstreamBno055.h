@@ -1,4 +1,4 @@
-// IMUstreamBno055.h - BNO055 バックエンド (v0.1.0)
+// IMUstreamBno055.h - BNO055 バックエンド (v0.2.0)
 // Bosch Sensortec BNO055 (9軸 + フュージョン内蔵)。
 // C++11 ヘッダオンリー。輸送に要求する追加メソッド: delayMs のみ
 // (モード遷移の必須待ち時間を輸送側抽象で吸収する。コア/
@@ -8,14 +8,22 @@
 // 注意: BNO055 は I2C クロックストレッチを使う。Wirestream の
 // タイムアウト設定はストレッチを許容する長さにすること。
 // 電源投入後は CONFIG モードで起動するまで約 400ms、リセット後は
-// 約 650ms かかる。begin() 前に待つか、失敗したら clear() して
-// 再試行すること (本バックエンドはリセットを発行しない)。
+// 約 650ms かかる。begin() は ID 応答を最大約500ms ポーリングする
+// が、それを超える場合は clear() して再試行すること
+// (本バックエンドはリセットを発行しない)。
+// 軸リマップ・温度ソースは既定値へ正規化するが、オフセット/
+// キャリブレーション値と外部水晶選択は触らない。
 //
 // 単位は UNIT_SEL=0x01 に固定する: 加速度 mg (1 LSB = 1 mg)、
 // ジャイロ deg/s (16 LSB/(deg/s))、オイラー角 deg (16 LSB/deg)、
-// 温度 degC (1 LSB = 1 degC)。レンジ設定 (ページ1) は生値スケール
-// には影響しない。フュージョンモードではセンサー設定が自動制御
-// される場合があるため、レンジ指定の効き方は実機確認項目。
+// 温度 degC (1 LSB = 1 degC)、方位は Windows 形式
+// (heading 0〜360deg、roll ±90deg、pitch ±180deg)。
+// レンジ設定 (ページ1) は非フュージョンモードでのみ有効。
+// フュージョンモードではセンサー設定が自動制御され実効値は
+// 加速度 ±4g / ジャイロ 2000dps 固定 (データシート §3.5.1) の
+// ため、フュージョンで非既定レンジを指定するとコンパイル拒否。
+// フュージョン時の加速度/ジャイロレジスタはオフセット補正済み
+// の値で、厳密な生値ではない。
 //
 // フュージョン出力 (クォータニオン/オイラー/線形加速度/重力/
 // キャリブレーション状態) はコア RawSample に入れず、opt-in 拡張
@@ -71,9 +79,19 @@ struct Bno055FusionPhysical {
     uint8_t calib_sys, calib_gyro, calib_accel, calib_mag;
 };
 
+// 磁気拡張サンプル (opt-in)。16 LSB/uT。
+struct Bno055MagSample {
+    int16_t x;
+    int16_t y;
+    int16_t z;
+};
+struct Bno055MagPhysical {
+    float x_ut, y_ut, z_ut;
+};
+
 // AccelRangeG: 2/4/8/16、GyroRangeDps: 125/250/500/1000/2000
-// (ページ1 ACC_CONFIG / GYR_CONFIG_0 のレンジ欄のみ書き換え、
-// 帯域等の他ビットは読み戻して保持する)。
+// (ページ1 ACC_CONFIG / GYR_CONFIG_0 は帯域・電源欄も含め
+// 既定値で正規化する。フュージョンモードでは 4/2000 のみ可)。
 template <Bno055Mode Mode = Bno055Mode::Ndof, int AccelRangeG = 4,
           int GyroRangeDps = 2000>
 struct Bno055 {
@@ -86,12 +104,21 @@ struct Bno055 {
                   "IMUstream Bno055: GyroRangeDps must be "
                   "125, 250, 500, 1000 or 2000");
 
-    struct State {};  // 保持状態なし
+    struct State {
+        bool page_dirty;  // ページ1に残った可能性 (失敗時回復用)
+        State() : page_dirty(false) {}
+    };
 
     static const bool is_fusion_mode =
         (Mode == Bno055Mode::Imu || Mode == Bno055Mode::Compass ||
          Mode == Bno055Mode::M4g || Mode == Bno055Mode::NdofFmcOff ||
          Mode == Bno055Mode::Ndof);
+
+    static_assert(!is_fusion_mode ||
+                      (AccelRangeG == 4 && GyroRangeDps == 2000),
+                  "IMUstream Bno055: fusion modes auto-control "
+                  "sensor ranges (fixed 4g / 2000dps); use "
+                  "AccelRangeG=4, GyroRangeDps=2000");
 
     // ページ0レジスタ
     static const uint8_t reg_chip_id    = 0x00;
@@ -102,6 +129,10 @@ struct Bno055 {
     static const uint8_t reg_unit_sel   = 0x3B;
     static const uint8_t reg_opr_mode   = 0x3D;
     static const uint8_t reg_pwr_mode   = 0x3E;
+    static const uint8_t reg_temp_source = 0x40;
+    static const uint8_t reg_axis_map_config = 0x41;
+    static const uint8_t reg_axis_map_sign   = 0x42;
+    static const uint8_t reg_sys_err    = 0x3A;
     // ページ1レジスタ
     static const uint8_t reg_acc_config    = 0x08;
     static const uint8_t reg_gyr_config_0  = 0x0A;
@@ -117,7 +148,7 @@ struct Bno055 {
 
     // UNIT_SEL=0x01 (mg / deg/s / deg / degC) 前提のスケール
     static const int32_t accel_lsb_per_g = 1000;
-    static const int32_t gyro_lsb_per_dps_x10 = 160;
+    static const int32_t gyro_lsb_per_dps_x1000 = 16000;
     // 温度は符号付き1バイト (1 LSB = 1 degC)。RawSample.temp に
     // そのまま入れる。
     static float temperature_c(int16_t raw) {
@@ -145,54 +176,114 @@ struct Bno055 {
         out.calib_mag   = static_cast<uint8_t>(raw.calib_stat & 3);
     }
 
-    // 初期化: CHIP_ID 照合 (不一致なら何も書かない) → CONFIG へ
-    // (19ms 待ち) → ページ0で UNIT_SEL / PWR_MODE → ページ1で
-    // レンジ設定 (他ビット保持) → ページ0へ戻す → 動作モードへ
-    // (7ms 待ち)。設定書き込みは CONFIG モードでのみ有効。
+    static void mag_to_physical(const Bno055MagSample &raw,
+                                Bno055MagPhysical &out) {
+        out.x_ut = raw.x / 16.0f;
+        out.y_ut = raw.y / 16.0f;
+        out.z_ut = raw.z / 16.0f;
+    }
+
+    // 初期化: ページ回復 → ID 照合 (CHIP/ACC/MAG/GYR、不一致なら
+    // 設定を書かない) → CONFIG へ (20ms 待ち) → PWR_MODE Normal →
+    // ページ0で UNIT_SEL・温度ソース・軸リマップ正規化 → ページ1で
+    // レンジ/帯域/電源欄を既定値で正規化 → ページ0へ戻す →
+    // 動作モードへ (8ms 待ち) → 読み戻し検証。
+    // ページ1で失敗しても page_dirty を残し、次回 begin() が
+    // ページを戻してから再試行できる (回復不能にしない)。
     template <typename Transport>
-    static Error begin(Transport &transport, State &) {
-        uint8_t id = 0;
-        if (!transport.readRegs(reg_chip_id, &id, 1))
-            return Error::Transport;
-        if (id != chip_id_value) return Error::IdentityMismatch;
+    static Error begin(Transport &transport, State &state) {
+        if (state.page_dirty) {
+            if (!transport.writeReg(reg_page_id, 0x00))
+                return Error::Transport;
+            state.page_dirty = false;
+        }
+        // 起動待ち: ID 応答を最大約500ms ポーリングする
+        // (電源投入後約400ms は応答しないことがある)
+        uint8_t ids[4] = {0, 0, 0, 0};
+        bool id_ok = false;
+        for (int i = 0; i < 51; ++i) {
+            if (transport.readRegs(reg_chip_id, ids, 4)) {
+                id_ok = true;
+                break;
+            }
+            transport.delayMs(10);
+        }
+        if (!id_ok) return Error::Transport;
+        if (ids[0] != chip_id_value) {
+            // 前回セッションがページ1に残した可能性を1回だけ回復
+            // して再照合する (ページ1の 0x00 は Reserved)
+            if (!transport.writeReg(reg_page_id, 0x00))
+                return Error::Transport;
+            if (!transport.readRegs(reg_chip_id, ids, 4))
+                return Error::Transport;
+            if (ids[0] != chip_id_value)
+                return Error::IdentityMismatch;
+        }
+        // ACC_ID 0xFB / MAG_ID 0x32 / GYR_ID 0x0F
+        if (ids[1] != 0xFB || ids[2] != 0x32 || ids[3] != 0x0F)
+            return Error::IdentityMismatch;
         if (!transport.writeReg(reg_opr_mode, mode_config))
             return Error::Transport;
-        transport.delayMs(19);  // 任意モード → CONFIG
+        transport.delayMs(20);  // 任意モード → CONFIG (仕様19ms+余裕)
+        if (!transport.writeReg(reg_pwr_mode, 0x00))  // Normal 先行
+            return Error::Transport;
+        transport.delayMs(1);
         if (!transport.writeReg(reg_page_id, 0x00))
             return Error::Transport;
         if (!transport.writeReg(reg_unit_sel, 0x01))
             return Error::Transport;
-        if (!transport.writeReg(reg_pwr_mode, 0x00))  // Normal
+        if (!transport.writeReg(reg_temp_source, 0x00))
             return Error::Transport;
-        // ページ1: レンジ欄だけ読み戻して書き換える
+        if (!transport.writeReg(reg_axis_map_config, 0x24))
+            return Error::Transport;
+        if (!transport.writeReg(reg_axis_map_sign, 0x00))
+            return Error::Transport;
+        // ページ1: 帯域・電源欄も含め既定値で正規化する
+        // ACC_CONFIG: Normal / 62.5Hz / range、GYR_CONFIG_0:
+        // 32Hz / range、GYR_CONFIG_1: Normal
+        state.page_dirty = true;
         if (!transport.writeReg(reg_page_id, 0x01))
             return Error::Transport;
-        uint8_t acc_cfg = 0;
-        if (!transport.readRegs(reg_acc_config, &acc_cfg, 1))
-            return Error::Transport;
-        acc_cfg = static_cast<uint8_t>((acc_cfg & ~0x03) |
-                                       acc_range_value);
+        const uint8_t acc_cfg =
+            static_cast<uint8_t>(0x0C | acc_range_value);
         if (!transport.writeReg(reg_acc_config, acc_cfg))
             return Error::Transport;
-        uint8_t gyr_cfg = 0;
-        if (!transport.readRegs(reg_gyr_config_0, &gyr_cfg, 1))
-            return Error::Transport;
-        gyr_cfg = static_cast<uint8_t>((gyr_cfg & ~0x07) |
-                                       gyr_range_value);
+        const uint8_t gyr_cfg =
+            static_cast<uint8_t>(0x38 | gyr_range_value);
         if (!transport.writeReg(reg_gyr_config_0, gyr_cfg))
+            return Error::Transport;
+        if (!transport.writeReg(0x0B, 0x00))  // GYR_CONFIG_1
             return Error::Transport;
         if (!transport.writeReg(reg_page_id, 0x00))
             return Error::Transport;
+        state.page_dirty = false;
         if (!transport.writeReg(reg_opr_mode,
                                 static_cast<uint8_t>(Mode)))
             return Error::Transport;
-        transport.delayMs(7);  // CONFIG → 任意モード
+        transport.delayMs(8);  // CONFIG → 任意モード (仕様7ms+余裕)
+        // 読み戻し検証 (CONFIG 外書き込みの無言破棄を検出する)
+        uint8_t verify[2] = {0, 0};
+        // UNIT_SEL 0x3B と OPR_MODE 0x3D は2バイト離れているため
+        // 個別に読む
+        if (!transport.readRegs(reg_unit_sel, &verify[0], 1))
+            return Error::Transport;
+        if (!transport.readRegs(reg_opr_mode, &verify[1], 1))
+            return Error::Transport;
+        if (verify[0] != 0x01 ||
+            (verify[1] & 0x0F) != static_cast<uint8_t>(Mode))
+            return Error::DeviceError;
+        uint8_t sys_err = 0;
+        if (!transport.readRegs(reg_sys_err, &sys_err, 1))
+            return Error::Transport;
+        if (sys_err != 0) return Error::DeviceError;
         return Error::None;
     }
 
     // 加速度+磁気+ジャイロ 18バイト (0x08、リトルエンディアン) と
-    // 温度1バイト (0x34) を読む。モードにより無効なセンサー
-    // (例: Compass のジャイロ) は 0 が返る。
+    // 温度1バイト (0x34) を読む。モードにより無効なセンサーの
+    // 値が 0 か前回値保持かはデータシートに明記が無く未確認。
+    // 温度ソースは加速度のため、加速度無効モードでは温度が
+    // 更新されない可能性がある。
     template <typename Transport>
     static Error readSample(Transport &transport, State &,
                             RawSample &out) {
@@ -243,6 +334,19 @@ struct Bno055 {
         out.gravity_z = detail::parse_le_i16(buf[24], buf[25]);
         // buf[26] は温度
         out.calib_stat = buf[27];
+        return Error::None;
+    }
+
+    // 磁気拡張読み (opt-in)。0x0E から6バイト、16 LSB/uT。
+    template <typename Transport>
+    static Error readExtension(Transport &transport, State &,
+                               Bno055MagSample &out) {
+        uint8_t buf[6];
+        if (!transport.readRegs(0x0E, buf, 6))
+            return Error::Transport;
+        out.x = detail::parse_le_i16(buf[0], buf[1]);
+        out.y = detail::parse_le_i16(buf[2], buf[3]);
+        out.z = detail::parse_le_i16(buf[4], buf[5]);
         return Error::None;
     }
 };

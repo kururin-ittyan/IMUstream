@@ -1,4 +1,4 @@
-// IMUstreamMpu9xxx.h - MPU9xxx 系統バックエンド (v0.1.0)
+// IMUstreamMpu9xxx.h - MPU9xxx 系統バックエンド (v0.2.0)
 // MPU-9150 (磁気 AK8975) / MPU-9250・9255 (磁気 AK8963)。
 // C++11 ヘッダオンリー。
 //
@@ -7,7 +7,7 @@
 //   主バスに 0x0C で現れ、通常の I2C デバイスとして読み書きできる。
 //   ASA (感度調整値) 読み・モード設定・DRDY 確認がそのまま書ける。
 //   補助 I2C マスタ方式 (EXT_SENS_DATA) は SPI 接続時に必須だが、
-//   本ライブラリは I2C 輸送前提のため v0.1.0 では実装しない
+//   本ライブラリは I2C 輸送前提のため 現時点では実装しない
 //   そのため輸送は「本体用」と「磁気用 (0x0C)」の
 //   2つを束ねた Mpu9xxxTransport を使う。
 // 輸送に要求する追加メソッド: delayMs (AK8975 単発測定のポーリングと
@@ -20,9 +20,14 @@
 // として使うこと: 9250 は Mpu6Chip::Mpu6500 と WHO_AM_I が違うため
 // そのままでは使えない点に注意)。
 //
-// 軸方向: 磁気軸は加速度/ジャイロ軸と一致していないことが公式資料で
-// 確認できるが、対応関係の符号は実機未検証のため、生値をそのまま
-// 返す (軸変換はしない)。
+// 軸方向: MagSample は磁気ダイ座標系の生値で、加速度/ジャイロ軸
+// とは一致しない (9250 では mag X = accel Y、mag Y = accel X、
+// mag Z = -accel Z とされる)。軸変換はしないので、姿勢推定へ
+// 入れる場合は利用側で変換すること。9150 の対応は未確認。
+// 制約: 磁気アドレス 0x0C 固定のため、同一バスに MPU9xxx を
+// 2個載せて両方バイパス有効化すると 0x0C が衝突する。
+// begin() は磁気初期化まで必須で、磁気が居ないと 6軸も開けない。
+// readExtension の輸送エラーは sticky で全体が止まる。
 #ifndef IMUSTREAM_MPU9XXX_H
 #define IMUSTREAM_MPU9XXX_H
 
@@ -56,6 +61,7 @@ struct MagSample {
     int16_t x;
     int16_t y;
     int16_t z;
+    bool data_skipped;  // DOR: 前回読みの間にサンプルが捨てられた
 };
 struct MagPhysicalSample {
     float x_ut;
@@ -75,6 +81,10 @@ enum class Mpu9Chip : uint8_t {
 template <Mpu9Chip Chip = Mpu9Chip::Mpu9250, int AccelRangeG = 2,
           int GyroRangeDps = 250, int MagRateHz = 100>
 struct Mpu9xxx {
+    static_assert(Chip == Mpu9Chip::Mpu9150 ||
+                      Chip == Mpu9Chip::Mpu9250 ||
+                      Chip == Mpu9Chip::Mpu9255,
+                  "IMUstream Mpu9xxx: invalid Mpu9Chip");
     static_assert(MagRateHz == 8 || MagRateHz == 100,
                   "IMUstream Mpu9xxx: MagRateHz must be 8 or 100");
 
@@ -93,8 +103,8 @@ struct Mpu9xxx {
     };
 
     static const int32_t accel_lsb_per_g = SixAxis::accel_lsb_per_g;
-    static const int32_t gyro_lsb_per_dps_x10 =
-        SixAxis::gyro_lsb_per_dps_x10;
+    static const int32_t gyro_lsb_per_dps_x1000 =
+        SixAxis::gyro_lsb_per_dps_x1000;
     static float temperature_c(int16_t raw) {
         return SixAxis::temperature_c(raw);
     }
@@ -125,6 +135,7 @@ struct Mpu9xxx {
     static const uint8_t mag_reg_hxl  = 0x03;  // ここから6バイト LE
     static const uint8_t mag_reg_st2  = 0x09;  // bit3 HOFL
     static const uint8_t mag_reg_cntl = 0x0A;  // CNTL / CNTL1
+    static const uint8_t mag_reg_astc = 0x0C;  // SELF (自己診断)
     static const uint8_t mag_reg_asa  = 0x10;  // ASAX..ASAZ
     static const uint8_t mag_wia_value = 0x48;
 
@@ -138,18 +149,11 @@ struct Mpu9xxx {
         if (!transport.main.readRegs(SixAxis::reg_who_am_i, &id, 1))
             return Error::Transport;
         if (id != who_am_i_value) return Error::IdentityMismatch;
-        // 6軸部 (WHO_AM_I 再照合を含む。期待値が SixAxis と違う
-        // 9250/9255 では使えないため、設定部分だけここで行う)
-        if (!transport.main.writeReg(SixAxis::reg_pwr_mgmt_1, 0x01))
-            return Error::Transport;
-        if (!transport.main.writeReg(
-                SixAxis::reg_gyro_config,
-                static_cast<uint8_t>(SixAxis::fs_sel << 3)))
-            return Error::Transport;
-        if (!transport.main.writeReg(
-                SixAxis::reg_accel_config,
-                static_cast<uint8_t>(SixAxis::afs_sel << 3)))
-            return Error::Transport;
+        // 6軸部 (起動待ち・残留状態正規化を含む。USER_CTRL は
+        // ここで 0 になるが、バイパスは直後に有効化する)
+        const Error six_error =
+            SixAxis::begin_settings(transport.main);
+        if (six_error != Error::None) return six_error;
         // バイパス: 補助マスタ無効 + BYPASS_EN=1
         if (!transport.main.writeReg(reg_user_ctrl, 0x00))
             return Error::Transport;
@@ -160,6 +164,9 @@ struct Mpu9xxx {
         if (!transport.mag.readRegs(mag_reg_wia, &wia, 1))
             return Error::Transport;
         if (wia != mag_wia_value) return Error::IdentityMismatch;
+        // 自己診断モード残留を消す (暖機再起動対策)
+        if (!transport.mag.writeReg(mag_reg_astc, 0x00))
+            return Error::Transport;
         // ASA 読み: パワーダウン → ヒューズROMモード → 読み →
         // パワーダウン → 測定モード。モード遷移は 100us 以上空ける
         // (AK8963 データシート明記。AK8975 でも安全側で共通化し、
@@ -196,9 +203,12 @@ struct Mpu9xxx {
         return SixAxis::readSample(transport.main, dummy, out);
     }
 
-    // 磁気読み (opt-in 拡張)。DRDY 未準備は NotReady、HOFL は
+    // 磁気読み (opt-in 拡張)。DRDY 未準備は NotReady、HOFL/DERR は
     // Overflow (どちらも一過性で sticky にしない。コア側の意味論)。
-    // ST2 まで読むことが AK8963 の読み出し終了条件。
+    // AK8963 は通常読み手順 (ST1 で DRDY 確認 → データ+ST2) を守る。
+    // DRDY=0 のままデータを読むと保護がかかり、測定終了を跨いだ
+    // サンプルを自分で捨てる (データスキップ) ため。
+    // AK8975 は単発測定を毎回起動するため最大約20ms ブロックする。
     template <typename Transport>
     static Error readExtension(Transport &transport, State &state,
                                MagSample &out) {
@@ -214,22 +224,38 @@ struct Mpu9xxx {
                 if (st1 & 0x01) { ready = true; break; }
                 transport.main.delayMs(1);
             }
-            if (!ready) return Error::NotReady;
+            if (!ready) {
+                // 測定中モードのまま次回 CNTL を書くのは原典の
+                // 遷移図に無い。電源断へ落としてから返す。
+                transport.mag.writeReg(mag_reg_cntl, 0x00);
+                transport.main.delayMs(1);
+                return Error::NotReady;
+            }
         }
-        // ST1 + データ6 + ST2 を一括読み (0x02 から8バイト)
-        uint8_t buf[8];
-        if (!transport.mag.readRegs(mag_reg_st1, buf, 8))
+        // まず ST1 だけ読み、DRDY が無ければデータに触れない
+        uint8_t st1 = 0;
+        if (!transport.mag.readRegs(mag_reg_st1, &st1, 1))
             return Error::Transport;
-        if (!(buf[0] & 0x01)) return Error::NotReady;
-        if (buf[7] & 0x08) return Error::Overflow;  // HOFL
-        out.x = adjust(detail::parse_le_i16(buf[1], buf[2]), state.asa_x);
-        out.y = adjust(detail::parse_le_i16(buf[3], buf[4]), state.asa_y);
-        out.z = adjust(detail::parse_le_i16(buf[5], buf[6]), state.asa_z);
+        if (!(st1 & 0x01)) return Error::NotReady;
+        // データ6 + ST2 を一括読み (0x03 から7バイト)。
+        // ST2 まで読むことが読み出し終了条件。
+        uint8_t buf[7];
+        if (!transport.mag.readRegs(mag_reg_hxl, buf, 7))
+            return Error::Transport;
+        if (buf[6] & 0x08) return Error::Overflow;  // HOFL
+        // AK8975 のみ DERR (bit2): 期間外読みでデータ不正
+        if (!mag_is_ak8963 && (buf[6] & 0x04))
+            return Error::Overflow;
+        out.x = adjust(detail::parse_le_i16(buf[0], buf[1]), state.asa_x);
+        out.y = adjust(detail::parse_le_i16(buf[2], buf[3]), state.asa_y);
+        out.z = adjust(detail::parse_le_i16(buf[4], buf[5]), state.asa_z);
+        out.data_skipped = (st1 & 0x02) != 0;  // DOR
         return Error::None;
     }
 
 private:
-    // 感度調整: Hadj = H * (((ASA-128)*0.5/128) + 1)
+    // 感度調整: Hadj = H * (((ASA-128)*0.5/128) + 1)。
+    // 補正後が int16 を超える場合は飽和クランプする (無言)。
     // 整数演算で丸め付き。float を使わないので磁気生値経路は軽い。
     static int16_t adjust(int16_t h, uint8_t asa) {
         const int32_t factor = 256 + (static_cast<int32_t>(asa) - 128);

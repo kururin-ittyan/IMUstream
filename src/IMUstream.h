@@ -1,4 +1,4 @@
-// IMUstream.h - IMUstream コア (v0.1.0)
+// IMUstream.h - IMUstream コア (v0.2.0)
 // BMI270 / BNO055 / MPU9xxx / MPU6xxx 系統を統一インターフェースで
 // 扱うベース層。C++11 ヘッダオンリー。コアは Arduino / Wirestream
 // 非依存。動的確保・仮想関数なし。
@@ -26,6 +26,7 @@
 //       // PROGMEM が通常メモリの環境では通常読みでよい)
 //   void delayMs(uint16_t ms);
 //       // 必須待ち時間 (BNO055 のモード遷移、AK8975 の単発測定等)。
+//       // 契約: 指定 ms 以上待つこと (下回って戻らない)。
 //       // Arduino の delay への依存をコア/バックエンドに入れず、
 //       // 輸送側 (アダプタ) が吸収するための抽象。
 // 状態 (good/fail) は輸送ではなく Imu 側が持つ。輸送は成否だけを
@@ -36,7 +37,7 @@
 //   static Error begin(Transport &, State &);
 //   static Error readSample(Transport &, State &, RawSample &);
 //   static const int32_t accel_lsb_per_g;
-//   static const int32_t gyro_lsb_per_dps_x10;
+//   static const int32_t gyro_lsb_per_dps_x1000;
 //   static float temperature_c(int16_t raw);  // opt-in 換算用
 // 任意 (opt-in 拡張。使う場合のみ実装すればよい):
 //   static Error beginWithConfig(Transport &, State &,
@@ -51,9 +52,11 @@
 // 状態語彙は RAMstream / ROMstream と統一する:
 // - good / fail、失敗は sticky。fail の間 begin() / read() / >> は
 //   輸送に触れず false を返す (連続失敗時にバスを叩き続けない)。
-// - clear() は状態のみリセット。センサー設定は変えない。
-//   回復は clear() → begin() の明示的な再試行で行う。
-// - 例外: readExtension() の NotReady / Overflow は一過性
+// - clear() は状態をリセットし begun も落とす。センサー設定は
+//   変えない。回復は clear() → begin() の明示的な再試行で行う
+//   (clear() 後の begin() なし読みは NotBegun。電源断・再投入を
+//   挟んだ未初期化デバイスの値を正常として返さないため)。
+// - 例外: NotReady / Overflow は一過性
 //   (データ未準備・そのサンプルだけ不正) なので sticky にしない。
 //   false を返し last_error() に理由を残すが、状態は good のまま。
 // - eof は IMU には意味を持たないため使わない (語彙だけ共通)。
@@ -65,9 +68,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define IMUSTREAM_VERSION "0.1.0"
+#define IMUSTREAM_VERSION "0.2.0"
 #define IMUSTREAM_VERSION_MAJOR 0
-#define IMUSTREAM_VERSION_MINOR 1
+#define IMUSTREAM_VERSION_MINOR 2
 #define IMUSTREAM_VERSION_PATCH 0
 
 namespace imustream {
@@ -143,9 +146,13 @@ class Imu {
 public:
     explicit Imu(Transport &transport)
         : transport_(transport),
+          backend_state_(),
           state_(goodbit),
           last_error_(Error::None),
           begun_(false) {}
+    // 状態の二重管理を防ぐためコピー/ムーブ不可
+    Imu(const Imu &) = delete;
+    Imu &operator=(const Imu &) = delete;
 
     uint8_t state() const { return state_; }
     bool good() const { return state_ == goodbit; }
@@ -154,14 +161,43 @@ public:
     bool operator!() const { return !good(); }
     Error last_error() const { return last_error_; }
     bool begun() const { return begun_; }
+    // バックエンド状態の読み取り専用アクセス (診断情報・補正係数等)
+    const typename Backend::State &backend_state() const {
+        return backend_state_;
+    }
 
-    // clear(): 状態のみリセット。センサー設定・begun は変えない。
-    // fail からの回復は clear() の後に begin() を再試行する
+    // opt-in 拡張ヘッダ用: 輸送とバックエンド状態へのアクセスを
+    // sticky / NotBegun / 一過性エラーの意味論付きで貸し出す。
+    // f は Error f(Transport &, Backend::State &) の形。
+    // 使わなければサイズに乗らない。
+    template <typename F>
+    bool with_backend(F f) {
+        if (!good()) return false;
+        if (!begun_) {
+            set_fail(Error::NotBegun);
+            return false;
+        }
+        const Error error = f(transport_, backend_state_);
+        if (error != Error::None) {
+            if (error == Error::NotReady || error == Error::Overflow) {
+                last_error_ = error;
+                return false;
+            }
+            set_fail(error);
+            return false;
+        }
+        last_error_ = Error::None;
+        return true;
+    }
+
+    // clear(): 状態をリセットし begun も落とす。センサー設定は
+    // 変えない。回復は clear() の後に begin() を再試行する
     // (begin 済みでも再初期化してよい。冪等な初期化をバックエンドに
     // 要求する)。
     void clear() {
         state_ = goodbit;
         last_error_ = Error::None;
+        begun_ = false;
     }
 
     // 識別照合と初期化。成功で true。fail 中は何もせず false (sticky)。
@@ -174,6 +210,7 @@ public:
             return false;
         }
         begun_ = true;
+        last_error_ = Error::None;
         return true;
     }
 
@@ -192,6 +229,7 @@ public:
             return false;
         }
         begun_ = true;
+        last_error_ = Error::None;
         return true;
     }
 
@@ -203,14 +241,19 @@ public:
             set_fail(Error::NotBegun);
             return false;
         }
-        RawSample sample;
+        RawSample sample = RawSample();
         const Error error =
             Backend::readSample(transport_, backend_state_, sample);
         if (error != Error::None) {
+            if (error == Error::NotReady || error == Error::Overflow) {
+                last_error_ = error;
+                return false;
+            }
             set_fail(error);
             return false;
         }
         out = sample;
+        last_error_ = Error::None;
         return true;
     }
 
@@ -224,7 +267,7 @@ public:
             set_fail(Error::NotBegun);
             return false;
         }
-        Sample sample;
+        Sample sample = Sample();
         const Error error =
             Backend::readExtension(transport_, backend_state_, sample);
         if (error != Error::None) {
@@ -236,6 +279,7 @@ public:
             return false;
         }
         out = sample;
+        last_error_ = Error::None;
         return true;
     }
 
@@ -250,7 +294,7 @@ public:
         const float accel_scale =
             1.0f / static_cast<float>(Backend::accel_lsb_per_g);
         const float gyro_scale =
-            10.0f / static_cast<float>(Backend::gyro_lsb_per_dps_x10);
+            1000.0f / static_cast<float>(Backend::gyro_lsb_per_dps_x1000);
         out.accel_x_g = raw.accel_x * accel_scale;
         out.accel_y_g = raw.accel_y * accel_scale;
         out.accel_z_g = raw.accel_z * accel_scale;

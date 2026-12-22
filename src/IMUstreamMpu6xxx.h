@@ -1,7 +1,7 @@
-// IMUstreamMpu6xxx.h - MPU6xxx 系統バックエンド (v0.1.0)
+// IMUstreamMpu6xxx.h - MPU6xxx 系統バックエンド (v0.2.0)
 // MPU-6000 / MPU-6050 / MPU-6500 / MPU-6886 の6軸部。
-// C++11 ヘッダオンリー。輸送に要求するのは writeReg / readRegs のみ
-// (追加メソッド不要。MPU-6050 経路の単純さを維持する)。
+// C++11 ヘッダオンリー。輸送に要求するのは writeReg / readRegs /
+// delayMs (スリープ解除後の起動待ちに使う)。
 //
 // 対象範囲と互換性判断:
 //   共通: I2Cアドレス 0x68/0x69 (AD0)、WHO_AM_I 0x75、
@@ -15,16 +15,24 @@
 //         温度換算 (6050: raw/340+36.53, 6500: raw/333.87+21,
 //         6886: raw/326.8+25)、6886 固有初期化
 //         (CONFIG 0x1A bit7 を 0 に、ACCEL_INTEL_CTRL 0x69 bit1 を 1 に)。
-//   触らないもの: CONFIG DLPF / SMPLRT_DIV / ACCEL_CONFIG2 は
-//         世代で意味が違う (6050系で 0x1D は FF_THR) ため v0.1.0 では
-//         設定しない。既定値のまま生値を読む最小構成。
-//         割り込み・DMP・FIFO・キャリブレーション・姿勢推定も範囲外。
+//   DLPF は既定 (DLPF_CFG=0) のまま: 加速度 BW 約260Hz (6500系は
+//   460Hz系)、ジャイロ BW 約250Hz、出力レートはジャイロ 8kHz /
+//   加速度 1kHz と広帯域・高レート。ポーリング読みではノイズと
+//   エイリアシングに注意。ACCEL_CONFIG2 (0x1D) は 6050系で FF_THR
+//   のため 6500/6886 のみ既定値へ戻す。
+//   割り込み・DMP・FIFO・キャリブレーション・姿勢推定も範囲外。
+//   ユーザオフセット等の前回設定は消さない (begin は全レジスタの
+//   正規化ではない)。鮮度保証 (DRDY) も無いポーリング前提。
 //
 // 初期化: WHO_AM_I 照合 (不一致なら設定を書かない) →
 //         (6886 のみ固有初期化) → PWR_MGMT_1 = 0x01
 //         (SLEEP 解除 + CLKSEL=1。6050系では X ジャイロ PLL、
-//         6500系では自動選択、6886 では必須指定) →
-//         GYRO_CONFIG / ACCEL_CONFIG にレンジ設定。冪等。
+//         6500系では自動選択、6886 では必須指定) → 起動待ち 100ms
+//         (ジャイロ起動 max 100ms) → 残留状態の正規化
+//         (CONFIG / SMPLRT_DIV / PWR_MGMT_2 / USER_CTRL /
+//         INT_ENABLE / FIFO_EN、6500/6886 は ACCEL_CONFIG2 /
+//         LP_MODE_CFG も) → レンジ設定。MCU のみ再起動して
+//         センサー電源が残る構成でも既知状態へ収束させる。
 #ifndef IMUSTREAM_MPU6XXX_H
 #define IMUSTREAM_MPU6XXX_H
 
@@ -46,6 +54,10 @@ enum class Mpu6Chip : uint8_t {
 template <Mpu6Chip Chip = Mpu6Chip::Mpu6050, int AccelRangeG = 2,
           int GyroRangeDps = 250>
 struct Mpu6xxx {
+    static_assert(Chip == Mpu6Chip::Mpu6050 ||
+                      Chip == Mpu6Chip::Mpu6500 ||
+                      Chip == Mpu6Chip::Mpu6886,
+                  "IMUstream Mpu6xxx: invalid Mpu6Chip");
     static_assert(AccelRangeG == 2 || AccelRangeG == 4 ||
                       AccelRangeG == 8 || AccelRangeG == 16,
                   "IMUstream Mpu6xxx: AccelRangeG must be 2, 4, 8 or 16");
@@ -57,11 +69,16 @@ struct Mpu6xxx {
     struct State {};  // 保持状態なし
 
     // レジスタアドレス
+    static const uint8_t reg_smplrt_div      = 0x19;
     static const uint8_t reg_config          = 0x1A;
     static const uint8_t reg_gyro_config     = 0x1B;
     static const uint8_t reg_accel_config    = 0x1C;
     static const uint8_t reg_data_start      = 0x3B;  // ACCEL_XOUT_H
+    static const uint8_t reg_fifo_en         = 0x23;
+    static const uint8_t reg_int_enable      = 0x38;
     static const uint8_t reg_accel_intel_ctl = 0x69;  // 6886 のみ
+    static const uint8_t reg_user_ctrl       = 0x6A;
+    static const uint8_t reg_pwr_mgmt_2      = 0x6C;
     static const uint8_t reg_pwr_mgmt_1      = 0x6B;
     static const uint8_t reg_who_am_i        = 0x75;
     static const uint8_t sample_bytes        = 14;
@@ -82,9 +99,10 @@ struct Mpu6xxx {
     static const int32_t accel_lsb_per_g =
         (AccelRangeG == 2) ? 16384 : (AccelRangeG == 4) ? 8192
                                  : (AccelRangeG == 8) ? 4096 : 2048;
-    static const int32_t gyro_lsb_per_dps_x10 =
-        (GyroRangeDps == 250) ? 1310 : (GyroRangeDps == 500) ? 655
-                                   : (GyroRangeDps == 1000) ? 328 : 164;
+    static const int32_t gyro_lsb_per_dps_x1000 =
+        (GyroRangeDps == 250) ? 131000 : (GyroRangeDps == 500) ? 65500
+                                     : (GyroRangeDps == 1000) ? 32800
+                                                              : 16400;
 
     static float temperature_c(int16_t raw) {
         // チップごとに感度・オフセットが違う
@@ -101,9 +119,14 @@ struct Mpu6xxx {
         if (!transport.readRegs(reg_who_am_i, &id, 1))
             return Error::Transport;
         if (id != who_am_i_value) return Error::IdentityMismatch;
+        return begin_settings(transport);
+    }
+
+    // ID 照合済み前提の設定適用 (MPU9xxx が本体設定に共用する)。
+    template <typename Transport>
+    static Error begin_settings(Transport &transport) {
         if (Chip == Mpu6Chip::Mpu6886) {
             // DS-000193: CONFIG bit7 (既定1) はユーザーが0にすること。
-            // DLPF_CFG 下位は既定のまま 0 を書く。
             if (!transport.writeReg(reg_config, 0x00))
                 return Error::Transport;
             // ACCEL_INTEL_CTRL bit1 OUTPUT_LIMIT は電源投入のたびに
@@ -114,6 +137,31 @@ struct Mpu6xxx {
         // SLEEP 解除 + CLKSEL=1
         if (!transport.writeReg(reg_pwr_mgmt_1, 0x01))
             return Error::Transport;
+        // ジャイロ起動待ち (6886 max 100ms、6050 typ 30ms)。
+        // 待たないと begin 直後の読みが未整定値を正常として返す。
+        transport.delayMs(100);
+        // 残留状態の正規化 (暖機再起動・他コードの設定残り対策)。
+        // 軸スタンバイ・DLPF/EXT_SYNC・分周・FIFO・割り込み・
+        // 補助マスタを既定へ戻す。
+        if (!transport.writeReg(reg_pwr_mgmt_2, 0x00))
+            return Error::Transport;
+        if (!transport.writeReg(reg_config, 0x00))
+            return Error::Transport;
+        if (!transport.writeReg(reg_smplrt_div, 0x00))
+            return Error::Transport;
+        if (Chip != Mpu6Chip::Mpu6050) {
+            // 6500/6886 のみ (6050系 0x1D は FF_THR、0x1E は別用途)
+            if (!transport.writeReg(0x1D, 0x00))  // ACCEL_CONFIG2
+                return Error::Transport;
+            if (!transport.writeReg(0x1E, 0x00))  // LP_MODE_CFG
+                return Error::Transport;
+        }
+        if (!transport.writeReg(reg_user_ctrl, 0x00))
+            return Error::Transport;
+        if (!transport.writeReg(reg_int_enable, 0x00))
+            return Error::Transport;
+        if (!transport.writeReg(reg_fifo_en, 0x00))
+            return Error::Transport;
         if (!transport.writeReg(reg_gyro_config,
                                 static_cast<uint8_t>(fs_sel << 3)))
             return Error::Transport;
@@ -123,8 +171,9 @@ struct Mpu6xxx {
         return Error::None;
     }
 
-    // 0x3B から14バイト一括読み。1回のバーストなので軸間の
-    // サンプリング時刻がずれない。
+    // 0x3B から14バイト一括読み。6050 ではバースト読みの同一
+    // サンプリング時刻が保証される。6500/6886 では原典に明文が
+    // 無く未確認 (8kHz 更新に対し読みが跨ぐ可能性は残る)。
     template <typename Transport>
     static Error readSample(Transport &transport, State &,
                             RawSample &out) {

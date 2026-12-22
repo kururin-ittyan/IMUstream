@@ -2,6 +2,8 @@
 // 配線: SDA/SCL をボードの I2C ピンへ、AD0 = GND (本体 0x68)。
 // 磁気は I2C バイパスで 0x0C に現れる (begin() が有効化する)。
 // MPU-9150 の場合は Mpu9Chip::Mpu9150 に変える (磁気 AK8975)。
+// 注意: 磁気軸は磁気ダイ座標系で加速度軸と一致しない
+// (9250 では mag X = accel Y、mag Y = accel X、mag Z = -accel Z)。
 #include <Wirestream.h>
 #include <IMUstream.h>
 #include <IMUstreamMpu9xxx.h>
@@ -58,6 +60,8 @@ void loop() {
         Serial.print(mphys.x_ut, 2); Serial.print(' ');
         Serial.print(mphys.y_ut, 2); Serial.print(' ');
         Serial.println(mphys.z_ut, 2);
+    } else if (imu.last_error() == imustream::Error::Overflow) {
+        Serial.println("mag overflow (strong field?)");
     } else if (imu.fail()) {
         Serial.print("imu failed, error=");
         Serial.println(static_cast<int>(imu.last_error()));

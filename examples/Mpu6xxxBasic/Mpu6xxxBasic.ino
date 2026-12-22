@@ -11,9 +11,10 @@ typedef wirestream::Bus<400000> Bus;
 typedef wirestream::Device<wirestream::Addr7<0x68>,
                            wirestream::DefaultTraits, Bus> Device;
 typedef imustream::WirestreamTransport<Device> Transport;
-typedef imustream::Imu<Transport, imustream::Mpu6050<2, 250> > Imu;
+typedef imustream::Mpu6050<2, 250> Backend;
+typedef imustream::Imu<Transport, Backend> Imu;
 // 意図したバックエンドが選ばれたことのガード
-static_assert(imustream::Mpu6050<2, 250>::who_am_i_value == 0x68,
+static_assert(Backend::who_am_i_value == 0x68,
               "backend guard");
 
 static Transport transport;

@@ -15,10 +15,10 @@
 // の条件で再配布される。
 //
 // 配置: AVR では PROGMEM (RAM 消費なし)。ESP32 / ホストでは
-// 通常の const 配列 (フラッシュ / rodata)。名前空間スコープの
-// const なので内部リンケージであり、複数 TU で include しても
-// 重複定義にならない。未使用 TU のコピーはリンカの
-// --gc-sections 等で除去される想定 (Arduino ビルドは有効)。
+// 通常の const 配列 (フラッシュ / rodata)。クラステンプレートの
+// 静的データメンバとして定義するため vague linkage で重複除去
+// され、複数 TU・異なる Bmi270 型で使っても実体は1コピーのみ。
+// begin() を呼ばない TU ではインスタンス化されず 0 バイト。
 // IMUSTREAM_BMI270_NO_BUNDLED_CONFIG を IMUstreamBmi270.h の
 // include 前に定義すると、このヘッダ自体が include されず
 // Flash 8192 バイトを避けられる。
@@ -37,7 +37,14 @@
 namespace imustream {
 namespace detail {
 
-const uint8_t bmi270_bundled_config[8192] IMUSTREAM_BMI270_CONFIG_ATTR = {
+template <typename Tag>
+struct Bmi270BundledConfig {
+    static const uint8_t data[8192];
+};
+
+template <typename Tag>
+const uint8_t Bmi270BundledConfig<Tag>::data[8192]
+    IMUSTREAM_BMI270_CONFIG_ATTR = {
     0xc8, 0x2e, 0x00, 0x2e, 0x80, 0x2e, 0x3d, 0xb1, 0xc8, 0x2e, 0x00, 0x2e, 0x80, 0x2e, 0x91, 0x03,
     0x80, 0x2e, 0xbc, 0xb0, 0x80, 0x2e, 0xa3, 0x03, 0xc8, 0x2e, 0x00, 0x2e, 0x80, 0x2e, 0x00, 0xb0,
     0x50, 0x30, 0x21, 0x2e, 0x59, 0xf5, 0x10, 0x30, 0x21, 0x2e, 0x6a, 0xf5, 0x80, 0x2e, 0x3b, 0x03,

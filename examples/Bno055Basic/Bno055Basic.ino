@@ -25,11 +25,14 @@ void setup() {
         Serial.println("bus begin failed");
         return;
     }
-    for (int i = 0; i < 10 && !imu.begin(); ++i) {
-        imu.clear();
-        delay(100);
+    for (int i = 0; i < 10 && !imu.begun(); ++i) {
+        if (!imu.begin()) {
+            if (i == 9) break;  // last_error を消さない
+            imu.clear();
+            delay(100);
+        }
     }
-    if (!imu) {
+    if (!imu.begun()) {
         Serial.print("imu begin failed, error=");
         Serial.println(static_cast<int>(imu.last_error()));
         return;
