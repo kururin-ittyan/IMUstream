@@ -1,0 +1,42 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Host tests (ASan+UBSan)
+        run: |
+          g++ -std=c++11 -Wall -Wextra -Werror -fsanitize=address,undefined -I src tests/host_test.cpp -o /tmp/host_test
+          /tmp/host_test
+      - name: Invalid settings must not compile
+        run: |
+          for f in tests/invalid_*.cpp; do
+            if g++ -std=c++11 -I src -fsyntax-only "$f" 2>/dev/null; then
+              echo "ERROR: $f compiled but must be rejected"; exit 1
+            fi
+            echo "ok (rejected): $f"
+          done
+  arduino-compile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install arduino-cli and cores
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
+          export PATH="$PWD/bin:$PATH"
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install arduino:avr
+          arduino-cli core install esp32:esp32
+      - name: Compile examples (Nano / XIAO ESP32-S3)
+        run: |
+          export PATH="$PWD/bin:$PATH"
+          git clone --depth 1 https://github.com/kururin-ittyan/Wirestream /tmp/Wirestream
+          for ex in examples/*/; do
+            echo "== $ex (nano)"
+            arduino-cli compile --fqbn arduino:avr:nano --library "$PWD" --library /tmp/Wirestream "$ex"
+            echo "== $ex (xiao esp32s3)"
+            arduino-cli compile --fqbn esp32:esp32:XIAO_ESP32S3 --library "$PWD" --library /tmp/Wirestream "$ex"
+          done
