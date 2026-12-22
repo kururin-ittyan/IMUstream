@@ -9,6 +9,13 @@ jobs:
         run: |
           g++ -std=c++11 -Wall -Wextra -Werror -fsanitize=address,undefined -I src tests/host_test.cpp -o /tmp/host_test
           /tmp/host_test
+          g++ -std=c++11 -Wall -Wextra -Werror -fsanitize=address,undefined -DIMUSTREAM_BMI270_NO_BUNDLED_CONFIG -I src tests/host_test.cpp -o /tmp/host_test_optout
+          /tmp/host_test_optout
+          for f in tests/test_*.cpp; do
+            echo "== $f"
+            g++ -std=c++11 -Wall -Wextra -Werror -fsanitize=address,undefined -I src "$f" -o /tmp/host_test_ext
+            /tmp/host_test_ext
+          done
       - name: Invalid settings must not compile
         run: |
           for f in tests/invalid_*.cpp; do
@@ -34,6 +41,7 @@ jobs:
         run: |
           export PATH="$PWD/bin:$PATH"
           git clone --depth 1 https://github.com/kururin-ittyan/Wirestream /tmp/Wirestream
+          grep -qx 'version=1.8.0' /tmp/Wirestream/library.properties
           for ex in examples/*/; do
             echo "== $ex (nano)"
             arduino-cli compile --fqbn arduino:avr:nano --library "$PWD" --library /tmp/Wirestream "$ex"
