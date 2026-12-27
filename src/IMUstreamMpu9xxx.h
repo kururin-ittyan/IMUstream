@@ -1,4 +1,4 @@
-// IMUstreamMpu9xxx.h - MPU9xxx 系統バックエンド (v0.2.0)
+// IMUstreamMpu9xxx.h - MPU9xxx 系統バックエンド (v0.2.1)
 // MPU-9150 (磁気 AK8975) / MPU-9250・9255 (磁気 AK8963)。
 // C++11 ヘッダオンリー。
 //

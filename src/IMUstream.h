@@ -1,4 +1,4 @@
-// IMUstream.h - IMUstream コア (v0.2.0)
+// IMUstream.h - IMUstream コア (v0.2.1)
 // BMI270 / BNO055 / MPU9xxx / MPU6xxx 系統を統一インターフェースで
 // 扱うベース層。C++11 ヘッダオンリー。コアは Arduino / Wirestream
 // 非依存。動的確保・仮想関数なし。
@@ -68,10 +68,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define IMUSTREAM_VERSION "0.2.0"
+#define IMUSTREAM_VERSION "0.2.1"
 #define IMUSTREAM_VERSION_MAJOR 0
 #define IMUSTREAM_VERSION_MINOR 2
-#define IMUSTREAM_VERSION_PATCH 0
+#define IMUSTREAM_VERSION_PATCH 1
 
 namespace imustream {
 

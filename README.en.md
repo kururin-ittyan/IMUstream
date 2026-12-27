@@ -12,7 +12,7 @@ are opt-in.
 Transport is abstracted, and a Wirestream adapter is included as
 opt-in.
 
-v0.2.0 (not yet verified on real hardware; see Verification below).
+v0.2.1 (not yet verified on real hardware; see Verification below).
 
 See [docs/REFERENCE.en.md](docs/REFERENCE.en.md)
 ([日本語](docs/REFERENCE.md)) for the full usage reference.
@@ -78,9 +78,12 @@ Mpu9xxxBasic / Bmi270Basic / Bno055Basic).
 - Recovery is `clear()` (also drops the begun flag) followed by retrying
   `begin()`.
 - `last_error()` distinguishes the cause: `Transport`,
-  `IdentityMismatch` (identity check failed; in this case no settings
-  are written at all), `NotBegun`, `DeviceError` (e.g. BMI270
-  internal status error), `NotReady` / `Overflow` (magnetometer not
+  `IdentityMismatch` (identity check failed; if the main-device
+  identity mismatches, no settings are written at all, but for an
+  MPU9xxx magnetometer mismatch the main-device settings and I2C
+  bypass have already been applied), `NotBegun`, `DeviceError`
+  (e.g. BMI270 internal
+  status error), `NotReady` / `Overflow` (magnetometer not
   ready / overflow; transient, so `readExtension` does not make them
   sticky).
 - On failure, the output argument of a read is left unchanged.
@@ -180,7 +183,7 @@ Mpu9xxxBasic / Bmi270Basic / Bno055Basic).
   With COM3 unconnected the internal pull-up selects address 0x29.
   Beware of I2C clock stretching.
 
-## Out of scope (v0.2.0)
+## Out of scope (v0.2.1)
 
 Attitude estimation filters, general axis conversion (except
 BMI270 feature-input remapping), MPU/BNO055 FIFO/DMP details,

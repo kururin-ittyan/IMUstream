@@ -9,7 +9,7 @@ Arduino 向け C++11 ヘッダオンリーライブラリ。Stream シリーズ�
 FIFO・特徴エンジン・AUX・校正・SPI 等）は opt-in。
 輸送は抽象化され、Wirestream アダプタを opt-in で同梱する。
 
-v0.2.0（実機未検証。検証状況は下記）。
+v0.2.1（実機未検証。検証状況は下記）。
 
 使い方の詳細は [docs/REFERENCE.md](docs/REFERENCE.md)
 （[English](docs/REFERENCE.en.md)）を参照。
@@ -73,7 +73,9 @@ Bmi270Basic / Bno055Basic）。
 - 回復は `clear()` の後に `begin()` を再試行（`clear()` は
   begun も落とすので、begin なしの読みはできない）。
 - `last_error()` で内訳を区別: `Transport`、`IdentityMismatch`
-  （識別不一致。この場合、設定は一切書かない）、`NotBegun`、
+  （識別不一致。本体の識別不一致時は設定は一切書かないが、
+  MPU9xxx の磁気照合失敗時は本体設定・I2C バイパス有効化済み）、
+  `NotBegun`、
   `DeviceError`（BMI270 内部ステータス異常等）、
   `NotReady` / `Overflow`（データ未準備・オーバーフロー。
   一過性のため sticky にしない）。BMI270 拡張の引数不正は
@@ -168,7 +170,7 @@ Bmi270Basic / Bno055Basic）。
   COM3 未接続では内部プルアップでアドレスは 0x29 側になる。
   I2C クロックストレッチに注意。
 
-## やらないこと (v0.2.0)
+## やらないこと (v0.2.1)
 
 姿勢推定フィルタ、一般的な軸変換（BMI270 特徴入力のリマップを
 除く）、MPU/BNO055 の FIFO・DMP 等の細部、BMI270 legacy config

@@ -1,4 +1,4 @@
-// IMUstreamBno055.h - BNO055 バックエンド (v0.2.0)
+// IMUstreamBno055.h - BNO055 バックエンド (v0.2.1)
 // Bosch Sensortec BNO055 (9軸 + フュージョン内蔵)。
 // C++11 ヘッダオンリー。輸送に要求する追加メソッド: delayMs のみ
 // (モード遷移の必須待ち時間を輸送側抽象で吸収する。コア/
@@ -95,6 +95,19 @@ struct Bno055MagPhysical {
 template <Bno055Mode Mode = Bno055Mode::Ndof, int AccelRangeG = 4,
           int GyroRangeDps = 2000>
 struct Bno055 {
+    static_assert(Mode == Bno055Mode::AccOnly ||
+                      Mode == Bno055Mode::MagOnly ||
+                      Mode == Bno055Mode::GyroOnly ||
+                      Mode == Bno055Mode::AccMag ||
+                      Mode == Bno055Mode::AccGyro ||
+                      Mode == Bno055Mode::MagGyro ||
+                      Mode == Bno055Mode::Amg ||
+                      Mode == Bno055Mode::Imu ||
+                      Mode == Bno055Mode::Compass ||
+                      Mode == Bno055Mode::M4g ||
+                      Mode == Bno055Mode::NdofFmcOff ||
+                      Mode == Bno055Mode::Ndof,
+                  "IMUstream Bno055: invalid Bno055Mode");
     static_assert(AccelRangeG == 2 || AccelRangeG == 4 ||
                       AccelRangeG == 8 || AccelRangeG == 16,
                   "IMUstream Bno055: AccelRangeG must be 2, 4, 8 or 16");

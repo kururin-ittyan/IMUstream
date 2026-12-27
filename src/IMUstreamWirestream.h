@@ -1,4 +1,4 @@
-// IMUstreamWirestream.h - Wirestream アダプタ (opt-in, v0.2.0)
+// IMUstreamWirestream.h - Wirestream アダプタ (opt-in, v0.2.1)
 // Wirestream の Device 型を IMUstream の輸送概念に適合させる薄い層。
 //
 // 使い方 (include 順序が重要。このヘッダは Wirestream.h を

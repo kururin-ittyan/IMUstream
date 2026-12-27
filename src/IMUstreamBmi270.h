@@ -1,4 +1,4 @@
-// IMUstreamBmi270.h - BMI270 バックエンド (v0.2.0)
+// IMUstreamBmi270.h - BMI270 バックエンド (v0.2.1)
 // Bosch Sensortec BMI270 (6軸)。C++11 ヘッダオンリー。
 // 輸送に要求する追加メソッド: writeRegs / writeRegsProgmem / delayMs。
 //   delayMs(ms): 指定 ms 以上待つこと (下回って戻らない)。
