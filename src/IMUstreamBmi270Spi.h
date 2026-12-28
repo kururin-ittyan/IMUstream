@@ -1,4 +1,4 @@
-// IMUstreamBmi270Spi.h - BMI270 SPI 輸送アダプタ (opt-in, v0.2.0)
+// IMUstreamBmi270Spi.h - BMI270 SPI 輸送アダプタ (opt-in, v0.2.1)
 // 4線 SPI で BMI270 を駆動する輸送型。C++11 ヘッダオンリー、
 // 動的確保・仮想関数なし。使わなければ 0 バイト。
 //

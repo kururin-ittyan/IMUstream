@@ -1,4 +1,4 @@
-// IMUstreamBmi270Calib.h - BMI270 校正・自己診断・NVM保存 (opt-in, v0.2.0)
+// IMUstreamBmi270Calib.h - BMI270 校正・自己診断・NVM保存 (opt-in, v0.2.1)
 // オフセット補償 / IOC / FOC / 加速度・ジャイロ自己診断 /
 // ジャイロゲイン更新 / NVM保存。C++11 ヘッダオンリー、
 // 動的確保・仮想関数なし。使わなければ 0 バイト

@@ -1,4 +1,4 @@
-// IMUstreamBmi270Aux.h - BMI270 AUX インターフェース拡張 (opt-in, v0.2.0)
+// IMUstreamBmi270Aux.h - BMI270 AUX インターフェース拡張 (opt-in, v0.2.1)
 // BMI270 の AUX I2C マスター (外部センサーを BMI270 経由で
 // 読む汎用輸送) を扱う。C++11 ヘッダオンリー。
 // 動的確保・仮想関数なし。使わなければ 0 バイト。

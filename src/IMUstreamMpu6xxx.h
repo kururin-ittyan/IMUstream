@@ -1,4 +1,4 @@
-// IMUstreamMpu6xxx.h - MPU6xxx 系統バックエンド (v0.2.0)
+// IMUstreamMpu6xxx.h - MPU6xxx 系統バックエンド (v0.2.1)
 // MPU-6000 / MPU-6050 / MPU-6500 / MPU-6886 の6軸部。
 // C++11 ヘッダオンリー。輸送に要求するのは writeReg / readRegs /
 // delayMs (スリープ解除後の起動待ちに使う)。

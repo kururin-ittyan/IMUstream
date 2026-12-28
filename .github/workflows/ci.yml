@@ -41,7 +41,7 @@ jobs:
         run: |
           export PATH="$PWD/bin:$PATH"
           git clone --depth 1 https://github.com/kururin-ittyan/Wirestream /tmp/Wirestream
-          grep -qx 'version=1.8.0' /tmp/Wirestream/library.properties
+          grep -qx 'version=1.9.2' /tmp/Wirestream/library.properties
           for ex in examples/*/; do
             echo "== $ex (nano)"
             arduino-cli compile --fqbn arduino:avr:nano --library "$PWD" --library /tmp/Wirestream "$ex"

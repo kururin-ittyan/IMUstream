@@ -1,4 +1,4 @@
-// IMUstreamBmi270Feature.h - BMI270 特徴エンジン拡張 (opt-in, v0.2.0)
+// IMUstreamBmi270Feature.h - BMI270 特徴エンジン拡張 (opt-in, v0.2.1)
 // Bosch Sensortec BMI270 の base config 特徴
 // (any/no/significant motion、step detector/counter/activity、
 //  wrist gesture / wrist wear wakeup、軸リマップ) を扱う。

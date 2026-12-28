@@ -2,7 +2,7 @@
 
 English | [日本語](REFERENCE.md)
 
-Version covered: v0.2.0 (`IMUSTREAM_VERSION`).
+Version covered: v0.2.1 (`IMUSTREAM_VERSION`).
 **Not yet verified on real hardware.** Verification covers host
 tests (mock transport) and real compiles (Arduino Nano, and
 XIAO ESP32-S3 in CI) only; no real sensor has been tested yet.
@@ -83,7 +83,10 @@ Unused backends and extensions cost 0 bytes if not included.
 
 1. Initialize the bus (`Bus::begin()`, the caller's job).
 2. Call `imu.begin()` for identity check and initialization. If
-   the identity register does not match, no settings are written.
+   the main-device identity register does not match, no settings
+   are written. For an MPU9xxx magnetometer mismatch, however,
+   it fails after the main-device settings have been written and
+   I2C bypass has been enabled.
 3. Read raw samples with `imu.read(raw)`. Convert with
    `Imu::to_physical(raw, phys)` only when physical units are
    needed (opt-in; if never called, no float code is linked).

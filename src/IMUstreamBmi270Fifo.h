@@ -1,4 +1,4 @@
-// IMUstreamBmi270Fifo.h - BMI270 FIFO + 割り込み拡張 (v0.2.0)
+// IMUstreamBmi270Fifo.h - BMI270 FIFO + 割り込み拡張 (v0.2.1)
 // opt-in 拡張ヘッダ。include して使わなければ 0 バイト。
 // C++11 ヘッダオンリー、動的確保・仮想関数なし。
 // 前提: Backend は Bmi270<...> 系であること (CAS 補正に
